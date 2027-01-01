@@ -4,7 +4,7 @@
 #
 #   include:
 #     - project: 'your-group/ci-templates'
-#       ref: v1
+#       ref: v1.1.0
 #       file: '/gitlab/security.gitlab-ci.yml'
 #
 # Optional variables you can override in the calling project:
@@ -14,7 +14,9 @@
 #   SECURITY_SEVERITY:       Trivy severities to report (default: "CRITICAL,HIGH,MEDIUM")
 #   SECURITY_FAIL_ON:        NONE | CRITICAL | HIGH | MEDIUM | LOW (default: "NONE")
 #   CI_TEMPLATES_REPO_URL:   Git URL to fetch scripts/ from (defaults to GitLab project URL if set)
-#   CI_TEMPLATES_REF:        Branch or tag of ci-templates (default: "v1")
+#   CI_TEMPLATES_REF:        Branch, tag, or commit SHA of ci-templates (default: "v1").
+#                            Set this to the same ref used in `include: ref:` so helper
+#                            scripts match the included template.
 #   GITLAB_COMMENT_TOKEN:    Optional PAT / Project Access Token (api scope) for sticky MR comments
 
 variables:
@@ -30,7 +32,7 @@ variables:
 .trivy_base:
   stage: $SECURITY_STAGE
   image:
-    name: aquasec/trivy:latest
+    name: aquasec/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36
     entrypoint: [""]
   before_script:
     - mkdir -p reports sboms
@@ -78,7 +80,7 @@ dependency-scanning:
 
 sast:
   stage: $SECURITY_STAGE
-  image: semgrep/semgrep:latest
+  image: semgrep/semgrep:1.190.0@sha256:7addb2e70ff1a67e571b3b5ace219c6148b3cb0ba533008a6e1cf5d6ef164402
   script:
     - |
       mkdir -p reports
@@ -108,7 +110,10 @@ merge_cyclonedx_sboms:
       mkdir -p artifacts/sbom .ci-templates
       if [ ! -f scripts/merge_cyclonedx_sboms.py ]; then
         apt-get update -qq && apt-get install -y -qq --no-install-recommends git ca-certificates >/dev/null
-        git clone --depth 1 --branch "$CI_TEMPLATES_REF" "$CI_TEMPLATES_REPO_URL" .ci-templates
+        git init .ci-templates
+        git -C .ci-templates remote add origin "$CI_TEMPLATES_REPO_URL"
+        git -C .ci-templates fetch --depth 1 origin "$CI_TEMPLATES_REF"
+        git -C .ci-templates checkout --detach FETCH_HEAD
         SCRIPT_DIR=".ci-templates/scripts"
       else
         SCRIPT_DIR="scripts"

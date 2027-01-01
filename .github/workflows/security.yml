@@ -45,10 +45,13 @@ on:
         type: boolean
         default: true
       template_ref:
-        description: "Branch or tag of sebbysg/ci-templates to fetch helper scripts from."
+        description: >-
+          Git ref of sebbysg/ci-templates used to fetch helper scripts. Leave empty
+          (the default) to use the same commit as this reusable workflow. Set a
+          branch, tag, or SHA to override. The previous default was "v1".
         required: false
         type: string
-        default: "v1"
+        default: ""
 
 # 100% free open-source stack (Trivy + Semgrep OSS + CycloneDX) — works on GitHub Free
 # for both public and private caller repositories with zero paid add-ons or UI setup.
@@ -59,6 +62,8 @@ jobs:
     if: inputs.image_artifact_pattern != ''
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    env:
+      TRIVY_IMAGE: aquasec/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36
     steps:
       - name: Download built Docker image tarballs
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
@@ -89,7 +94,7 @@ jobs:
               -v "$PWD:/work" \
               -v /tmp/trivy-cache:/root/.cache \
               -w /work \
-              aquasec/trivy:latest \
+              "$TRIVY_IMAGE" \
               image --input "/work/$tar" \
                 --format json \
                 --output "/work/reports/trivy-${base}.json" \
@@ -100,7 +105,7 @@ jobs:
               -v "$PWD:/work" \
               -v /tmp/trivy-cache:/root/.cache \
               -w /work \
-              aquasec/trivy:latest \
+              "$TRIVY_IMAGE" \
               image --input "/work/$tar" \
                 --format cyclonedx \
                 --output "/work/sboms/${base}.cdx.json" \
@@ -128,7 +133,7 @@ jobs:
         run: mkdir -p reports sboms
 
       - name: Scan repository dependencies and secrets (JSON)
-        uses: aquasecurity/trivy-action@915b19bbe73b92a6cf82a1bc12b087c9a19a5fe2 # v0.28.0
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           scan-type: fs
           scan-ref: .
@@ -137,15 +142,17 @@ jobs:
           output: reports/trivy-dependencies.json
           severity: ${{ inputs.severity }}
           ignore-unfixed: ${{ inputs.ignore_unfixed }}
+          version: v0.77.0
           exit-code: "0"
 
       - name: Generate repository CycloneDX SBOM
-        uses: aquasecurity/trivy-action@915b19bbe73b92a6cf82a1bc12b087c9a19a5fe2 # v0.28.0
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           scan-type: fs
           scan-ref: .
           format: cyclonedx
           output: sboms/repo-dependencies.cdx.json
+          version: v0.77.0
           exit-code: "0"
 
       - name: Upload dependency scan report and SBOM
@@ -161,6 +168,8 @@ jobs:
     name: "security: sast (Semgrep OSS)"
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    env:
+      SEMGREP_IMAGE: semgrep/semgrep:1.190.0@sha256:7addb2e70ff1a67e571b3b5ace219c6148b3cb0ba533008a6e1cf5d6ef164402
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
@@ -176,7 +185,7 @@ jobs:
           docker run --rm \
             -v "$PWD:/src" \
             -w /src \
-            semgrep/semgrep:latest \
+            "$SEMGREP_IMAGE" \
             semgrep scan \
               "${args[@]}" \
               --metrics=off \
@@ -208,8 +217,8 @@ jobs:
       - name: Checkout reusable helper scripts
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          repository: sebbysg/ci-templates
-          ref: ${{ inputs.template_ref }}
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ inputs.template_ref || job.workflow_sha }}
           path: .ci-templates
 
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
