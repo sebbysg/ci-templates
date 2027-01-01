@@ -1,0 +1,272 @@
+name: Reusable Security & SBOM Pipeline
+
+on:
+  workflow_call:
+    inputs:
+      image_artifact_pattern:
+        description: >-
+          Optional artifact glob containing Docker image tarballs (*.tar) built by an
+          upstream job (e.g. "images-*"). Leave empty to skip container scanning.
+        required: false
+        type: string
+        default: ""
+      semgrep_configs:
+        description: >-
+          Space-separated Semgrep OSS rulesets (e.g. "p/python p/typescript p/owasp-top-ten"
+          or "auto").
+        required: false
+        type: string
+        default: "p/owasp-top-ten"
+      severity:
+        description: "Comma-separated Trivy severities to report."
+        required: false
+        type: string
+        default: "CRITICAL,HIGH,MEDIUM"
+      fail_on:
+        description: >-
+          Minimum severity that fails the workflow: NONE (report-only), CRITICAL, HIGH,
+          MEDIUM, or LOW.
+        required: false
+        type: string
+        default: "NONE"
+      project_name:
+        description: "Application name embedded in the merged CycloneDX SBOM (defaults to repo name)."
+        required: false
+        type: string
+        default: ""
+      post_pr_comment:
+        description: "Post or update a single sticky security summary comment on pull requests."
+        required: false
+        type: boolean
+        default: true
+      template_ref:
+        description: "Branch or tag of sebbysg/ci-templates to fetch helper scripts from."
+        required: false
+        type: string
+        default: "v1"
+
+# 100% free open-source stack (Trivy + Semgrep OSS + CycloneDX) — works on GitHub Free
+# for both public and private caller repositories with zero paid add-ons or UI setup.
+
+jobs:
+  container_scanning:
+    name: "security: container_scanning"
+    if: inputs.image_artifact_pattern != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Download built Docker image tarballs
+        uses: actions/download-artifact@v4
+        with:
+          pattern: ${{ inputs.image_artifact_pattern }}
+          path: images
+          merge-multiple: false
+
+      - name: Scan every image tarball with Trivy (JSON + CycloneDX SBOM)
+        env:
+          TRIVY_SEVERITY: ${{ inputs.severity }}
+        run: |
+          mkdir -p reports sboms /tmp/trivy-cache
+          mapfile -t tarballs < <(find images -type f -name '*.tar' | sort)
+          if [ "${#tarballs[@]}" -eq 0 ]; then
+            echo "::warning::No *.tar files found under artifacts matching '${{ inputs.image_artifact_pattern }}'."
+            exit 0
+          fi
+          for tar in "${tarballs[@]}"; do
+            base=$(basename "$tar" .tar)
+            echo "Scanning image tarball: $tar ($base)"
+            docker run --rm \
+              -v "$PWD:/work" \
+              -v /tmp/trivy-cache:/root/.cache \
+              -w /work \
+              aquasec/trivy:latest \
+              image --input "/work/$tar" \
+                --format json \
+                --output "/work/reports/trivy-${base}.json" \
+                --severity "$TRIVY_SEVERITY" \
+                --exit-code 0
+            docker run --rm \
+              -v "$PWD:/work" \
+              -v /tmp/trivy-cache:/root/.cache \
+              -w /work \
+              aquasec/trivy:latest \
+              image --input "/work/$tar" \
+                --format cyclonedx \
+                --output "/work/sboms/${base}.cdx.json" \
+                --exit-code 0
+          done
+
+      - name: Upload container scan reports and SBOMs
+        uses: actions/upload-artifact@v4
+        with:
+          name: security-containers
+          path: |
+            sboms/*.cdx.json
+            reports/trivy-*.json
+          if-no-files-found: ignore
+          retention-days: 14
+
+  dependency_scanning:
+    name: "security: dependency-scanning"
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Prepare output directories
+        run: mkdir -p reports sboms
+
+      - name: Scan repository dependencies and secrets (JSON)
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          scanners: vuln,secret
+          format: json
+          output: reports/trivy-dependencies.json
+          severity: ${{ inputs.severity }}
+          exit-code: "0"
+
+      - name: Generate repository CycloneDX SBOM
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          format: cyclonedx
+          output: sboms/repo-dependencies.cdx.json
+          exit-code: "0"
+
+      - name: Upload dependency scan report and SBOM
+        uses: actions/upload-artifact@v4
+        with:
+          name: security-dependencies
+          path: |
+            sboms/repo-dependencies.cdx.json
+            reports/trivy-dependencies.json
+          retention-days: 14
+
+  sast:
+    name: "security: sast (Semgrep OSS)"
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run Semgrep OSS SAST scan
+        env:
+          SEMGREP_CONFIGS: ${{ inputs.semgrep_configs }}
+        run: |
+          mkdir -p reports
+          args=()
+          for cfg in $SEMGREP_CONFIGS; do
+            args+=(--config "$cfg")
+          done
+          docker run --rm \
+            -v "$PWD:/src" \
+            -w /src \
+            semgrep/semgrep:latest \
+            semgrep scan \
+              "${args[@]}" \
+              --metrics=off \
+              --json \
+              --output /src/reports/semgrep-sast.json \
+              .
+
+      - name: Upload Semgrep SAST report
+        uses: actions/upload-artifact@v4
+        with:
+          name: security-sast
+          path: reports/semgrep-sast.json
+          retention-days: 14
+
+  merge_cyclonedx_sboms:
+    name: "security: merge_cyclonedx_sboms & report"
+    needs: [container_scanning, dependency_scanning, sast]
+    if: >-
+      !cancelled() &&
+      (needs.container_scanning.result == 'success' || needs.container_scanning.result == 'skipped') &&
+      needs.dependency_scanning.result == 'success' &&
+      needs.sast.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - name: Checkout reusable helper scripts
+        uses: actions/checkout@v4
+        with:
+          repository: sebbysg/ci-templates
+          ref: ${{ inputs.template_ref }}
+          path: .ci-templates
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Download security reports and CycloneDX SBOMs
+        uses: actions/download-artifact@v4
+        with:
+          pattern: security-*
+          path: security-inputs
+          merge-multiple: false
+
+      - name: Merge CycloneDX SBOMs into one artifact
+        env:
+          PROJECT_NAME: ${{ inputs.project_name || github.event.repository.name }}
+        run: |
+          mkdir -p artifacts/sbom
+          python .ci-templates/scripts/merge_cyclonedx_sboms.py \
+            --output artifacts/sbom/sbom.cdx.json \
+            --name "$PROJECT_NAME" \
+            --version "${{ github.sha }}" \
+            security-inputs
+
+      - name: Generate Markdown security summary and evaluate policy
+        id: report
+        env:
+          FAIL_ON: ${{ inputs.fail_on }}
+        run: |
+          set +e
+          python .ci-templates/scripts/security_report.py \
+            --reports-dir security-inputs \
+            --sbom artifacts/sbom/sbom.cdx.json \
+            --markdown-out artifacts/security-summary.md \
+            --fail-on "$FAIL_ON"
+          rc=$?
+          cat artifacts/security-summary.md >> "$GITHUB_STEP_SUMMARY"
+          echo "exit_code=$rc" >> "$GITHUB_OUTPUT"
+
+      - name: Post or update sticky PR security comment
+        if: >-
+          always() &&
+          inputs.post_pr_comment &&
+          github.event_name == 'pull_request' &&
+          github.event.pull_request.head.repo.full_name == github.repository
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          REPO: ${{ github.repository }}
+        run: |
+          comment_id=$(gh api "repos/$REPO/issues/$PR_NUMBER/comments" \
+            --jq '.[] | select(.body | contains("<!-- spc-security-report -->")) | .id' | head -n 1)
+          if [ -n "$comment_id" ]; then
+            gh api -X PATCH "repos/$REPO/issues/comments/$comment_id" -F body=@artifacts/security-summary.md >/dev/null
+          else
+            gh api -X POST "repos/$REPO/issues/$PR_NUMBER/comments" -F body=@artifacts/security-summary.md >/dev/null
+          fi
+
+      - name: Upload unified CycloneDX SBOM and summary
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cyclonedx-sbom-merged
+          path: |
+            artifacts/sbom/sbom.cdx.json
+            artifacts/security-summary.md
+          retention-days: 30
+
+      - name: Enforce security policy threshold
+        if: steps.report.outputs.exit_code != '0'
+        run: exit "${{ steps.report.outputs.exit_code }}"

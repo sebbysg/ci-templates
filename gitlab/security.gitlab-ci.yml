@@ -1,0 +1,148 @@
+# Reusable tier-free GitLab CI security & SBOM template (works on GitLab Free).
+#
+# Include from any GitLab project's .gitlab-ci.yml:
+#
+#   include:
+#     - project: 'your-group/ci-templates'
+#       ref: v1
+#       file: '/gitlab/security.gitlab-ci.yml'
+#
+# Optional variables you can override in the calling project:
+#   SECURITY_STAGE:          "security" (stage name; must exist in your `stages:`)
+#   SECURITY_IMAGES:         Space-separated registry images to scan (empty skips container scan)
+#   SECURITY_SEMGREP_CONFIGS: Space-separated Semgrep OSS configs (default: "p/owasp-top-ten")
+#   SECURITY_SEVERITY:       Trivy severities to report (default: "CRITICAL,HIGH,MEDIUM")
+#   SECURITY_FAIL_ON:        NONE | CRITICAL | HIGH | MEDIUM | LOW (default: "NONE")
+#   CI_TEMPLATES_REPO_URL:   Git URL to fetch scripts/ from (defaults to GitLab project URL if set)
+#   CI_TEMPLATES_REF:        Branch or tag of ci-templates (default: "v1")
+#   GITLAB_COMMENT_TOKEN:    Optional PAT / Project Access Token (api scope) for sticky MR comments
+
+variables:
+  SECURITY_STAGE: "security"
+  SECURITY_IMAGES: ""
+  SECURITY_SEMGREP_CONFIGS: "p/owasp-top-ten"
+  SECURITY_SEVERITY: "CRITICAL,HIGH,MEDIUM"
+  SECURITY_FAIL_ON: "NONE"
+  CI_TEMPLATES_REPO_URL: "https://github.com/sebbysg/ci-templates.git"
+  CI_TEMPLATES_REF: "v1"
+
+.trivy_base:
+  stage: $SECURITY_STAGE
+  image:
+    name: aquasec/trivy:latest
+    entrypoint: [""]
+  before_script:
+    - mkdir -p reports sboms
+
+container_scanning:
+  extends: .trivy_base
+  rules:
+    - if: '$SECURITY_IMAGES != ""'
+  variables:
+    TRIVY_USERNAME: "$CI_REGISTRY_USER"
+    TRIVY_PASSWORD: "$CI_REGISTRY_PASSWORD"
+  script:
+    - |
+      for img in $SECURITY_IMAGES; do
+        slug=$(printf '%s' "$img" | sed 's/[^A-Za-z0-9._-]/_/g')
+        echo "Scanning image: $img ($slug)"
+        trivy image --format json -o "reports/trivy-${slug}.json" --severity "$SECURITY_SEVERITY" --exit-code 0 "$img"
+        trivy image --format cyclonedx -o "sboms/${slug}.cdx.json" --exit-code 0 "$img"
+      done
+  artifacts:
+    paths:
+      - reports/
+      - sboms/
+    expire_in: 14 days
+
+dependency-scanning:
+  extends: .trivy_base
+  script:
+    - trivy fs --scanners vuln,secret --format json -o reports/trivy-dependencies.json --severity "$SECURITY_SEVERITY" --exit-code 0 .
+    - trivy fs --format cyclonedx -o sboms/repo-dependencies.cdx.json --exit-code 0 .
+  artifacts:
+    paths:
+      - reports/
+      - sboms/
+    expire_in: 14 days
+
+sast:
+  stage: $SECURITY_STAGE
+  image: semgrep/semgrep:latest
+  script:
+    - |
+      mkdir -p reports
+      set --
+      for cfg in $SECURITY_SEMGREP_CONFIGS; do
+        set -- "$@" --config "$cfg"
+      done
+      semgrep scan "$@" --metrics=off --json --output reports/semgrep-sast.json .
+  artifacts:
+    paths:
+      - reports/semgrep-sast.json
+    expire_in: 14 days
+
+merge_cyclonedx_sboms:
+  stage: $SECURITY_STAGE
+  image: python:3.11-slim
+  needs:
+    - job: container_scanning
+      artifacts: true
+      optional: true
+    - job: dependency-scanning
+      artifacts: true
+    - job: sast
+      artifacts: true
+  script:
+    - |
+      mkdir -p artifacts/sbom .ci-templates
+      if [ ! -f scripts/merge_cyclonedx_sboms.py ]; then
+        apt-get update -qq && apt-get install -y -qq --no-install-recommends git ca-certificates >/dev/null
+        git clone --depth 1 --branch "$CI_TEMPLATES_REF" "$CI_TEMPLATES_REPO_URL" .ci-templates
+        SCRIPT_DIR=".ci-templates/scripts"
+      else
+        SCRIPT_DIR="scripts"
+      fi
+      python "$SCRIPT_DIR/merge_cyclonedx_sboms.py" \
+        --output artifacts/sbom/sbom.cdx.json \
+        --name "$CI_PROJECT_NAME" \
+        --version "$CI_COMMIT_SHORT_SHA" \
+        sboms
+      set +e
+      python "$SCRIPT_DIR/security_report.py" \
+        --reports-dir reports \
+        --sbom artifacts/sbom/sbom.cdx.json \
+        --markdown-out artifacts/security-summary.md \
+        --fail-on "$SECURITY_FAIL_ON"
+      rc=$?
+      cat artifacts/security-summary.md
+      if [ -n "$CI_MERGE_REQUEST_IID" ] && [ -n "$GITLAB_COMMENT_TOKEN" ]; then
+        API="$CI_API_V4_URL/projects/$CI_PROJECT_ID/merge_requests/$CI_MERGE_REQUEST_IID/notes"
+        NOTE_ID=$(python - "$API" "$GITLAB_COMMENT_TOKEN" <<'PY'
+      import json, sys, urllib.request
+      req = urllib.request.Request(sys.argv[1], headers={"PRIVATE-TOKEN": sys.argv[2]})
+      notes = json.loads(urllib.request.urlopen(req).read())
+      print(next((n["id"] for n in notes if "<!-- spc-security-report -->" in n.get("body", "")), ""))
+      PY
+        )
+        python - "$API" "$GITLAB_COMMENT_TOKEN" "$NOTE_ID" artifacts/security-summary.md <<'PY'
+      import json, sys, urllib.request
+      api, token, note_id, path = sys.argv[1:5]
+      body = open(path, encoding="utf-8").read()
+      url, method = (f"{api}/{note_id}", "PUT") if note_id else (api, "POST")
+      req = urllib.request.Request(
+          url,
+          data=json.dumps({"body": body}).encode(),
+          headers={"PRIVATE-TOKEN": token, "Content-Type": "application/json"},
+          method=method,
+      )
+      urllib.request.urlopen(req).read()
+      PY
+      fi
+      exit "$rc"
+  artifacts:
+    when: always
+    paths:
+      - artifacts/sbom/sbom.cdx.json
+      - artifacts/security-summary.md
+    expire_in: 30 days
