@@ -1,0 +1,79 @@
+name: E2E reusable security workflow
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  build_fixture_image:
+    name: Build fixture image tarball
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Build and save fixture image
+        run: |
+          mkdir -p /tmp/images
+          docker build -t ci-templates-e2e:fixture tests/e2e-fixture
+          docker save ci-templates-e2e:fixture -o /tmp/images/e2e-fixture.tar
+
+      - name: Upload fixture image tarball
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: images-e2e
+          path: /tmp/images/e2e-fixture.tar
+          retention-days: 1
+
+  security:
+    name: Call reusable security workflow
+    needs: [build_fixture_image]
+    permissions:
+      contents: read
+      pull-requests: write
+    uses: ./.github/workflows/security.yml
+    with:
+      image_artifact_pattern: "images-*"
+      semgrep_configs: "p/python p/owasp-top-ten"
+      severity: "CRITICAL,HIGH,MEDIUM"
+      ignore_unfixed: true
+      fail_on: NONE
+      project_name: ci-templates-e2e
+      post_pr_comment: false
+
+  verify_reports:
+    name: Verify reusable workflow artifacts
+    needs: [security]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Download merged SBOM and summary
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: cyclonedx-sbom-merged
+          path: artifacts
+
+      - name: Download dependency scan report
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: security-dependencies
+          path: artifacts/dependencies
+
+      - name: Assert reports were produced
+        run: |
+          test -s artifacts/sbom.cdx.json
+          test -s artifacts/security-summary.md
+          test -s artifacts/dependencies/trivy-dependencies.json
+          python - <<'PY'
+          import json
+          from pathlib import Path
+          sbom = json.loads(Path("artifacts/sbom.cdx.json").read_text(encoding="utf-8"))
+          assert sbom.get("bomFormat") == "CycloneDX", sbom
+          summary = Path("artifacts/security-summary.md").read_text(encoding="utf-8")
+          assert "Security & SBOM Summary" in summary
+          print("E2E reusable security workflow produced a merged SBOM and summary.")
+          PY
