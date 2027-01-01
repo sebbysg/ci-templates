@@ -65,13 +65,14 @@ jobs:
 
       - name: Assert reports were produced
         run: |
-          test -s artifacts/sbom.cdx.json
+          find artifacts -type f | sort
+          test -s artifacts/sbom/sbom.cdx.json
           test -s artifacts/security-summary.md
-          test -s artifacts/dependencies/trivy-dependencies.json
+          test -s artifacts/dependencies/reports/trivy-dependencies.json
           python - <<'PY'
           import json
           from pathlib import Path
-          sbom = json.loads(Path("artifacts/sbom.cdx.json").read_text(encoding="utf-8"))
+          sbom = json.loads(Path("artifacts/sbom/sbom.cdx.json").read_text(encoding="utf-8"))
           assert sbom.get("bomFormat") == "CycloneDX", sbom
           summary = Path("artifacts/security-summary.md").read_text(encoding="utf-8")
           assert "Security & SBOM Summary" in summary
